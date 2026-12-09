@@ -4,12 +4,14 @@
 #include <QDateTime>
 
 namespace rutool {
+struct ReleaseFile { QString name, original, patched; };
 struct TranslationRelease {
     QString id, version, originalHash, sha256, author;
     QUrl url;
     qint64 bytes{}, sequence{};
     QDateTime published;
-    QJsonObject attestation;
+    QJsonObject attestation, filesAttestation;
+    QList<ReleaseFile> files;
     QString name;
     bool premium{};
     bool main{};

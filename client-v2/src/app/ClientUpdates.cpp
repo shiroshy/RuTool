@@ -35,28 +35,41 @@ void ClientController::runApplicationUpdate() {
     const auto release = *applicationRelease_; const auto envelope = applicationEnvelope_;
     const auto root = QCoreApplication::applicationDirPath(), cache = QDir(dataRoot_).filePath(QStringLiteral("ApplicationUpdates/%1").arg(QUuid::createUuid().toString(QUuid::Id128)));
     cancel_ = std::make_shared<std::atomic_bool>(false); const auto cancellation = cancel_;
-    busy_ = true; cancellable_ = true; operationStatus_ = QStringLiteral("Готовим обновление программы…"); emit changed();
+    busy_ = true; cancellable_ = true; downloadProgress_ = 0; operationStatus_ = QStringLiteral("Готовим обновление программы…"); emit changed();
     workWatcher_.setFuture(QtConcurrent::run([this, release, envelope, root, cache, cancellation]() -> rutool::Result<Work> {
         if (QVersionNumber::fromString(release.version) <= QVersionNumber::fromString(QStringLiteral(RUTOOL_APP_VERSION))) return std::unexpected(updateError(QStringLiteral("Обновление устарело.")));
-        quint64 required{}; for (const auto& file : release.files) required += static_cast<quint64>(file.bytes);
-        auto space = rutool::platform::requireFreeSpace({{cache, required + 4 * 1024 * 1024}}); if (!space) return std::unexpected(space.error());
+        qint64 required{};
+        for (const auto& file : release.files) required += file.bytes;
+        auto space = rutool::platform::requireFreeSpace({{cache, static_cast<quint64>(required) + 4 * 1024 * 1024}}); if (!space) return std::unexpected(space.error());
         const auto stage = QDir(cache).filePath(QStringLiteral("stage")); if (!QDir().mkpath(stage)) return std::unexpected(updateError(QStringLiteral("Не удалось создать каталог обновления.")));
         auto cacheLease = rutool::platform::FileLock::directoryLease(cache); if (!cacheLease) return std::unexpected(cacheLease.error());
         auto started = rutool::platform::currentProcessStartedTicks(); if (!started) return std::unexpected(started.error());
         const QJsonObject owner{{QStringLiteral("ProcessId"), QCoreApplication::applicationPid()}, {QStringLiteral("ProcessStartedUtcTicks"), *started}};
         if (!save(QDir(cache).filePath(QStringLiteral("owner.json")), QJsonDocument(owner).toJson(QJsonDocument::Compact))) return std::unexpected(updateError(QStringLiteral("Не удалось сохранить владельца загрузки.")));
         QNetworkAccessManager transfers;
+        const auto publishProgress = [this, required, cancellation](qint64 prepared) {
+            QMetaObject::invokeMethod(this, [this, required, cancellation, prepared] {
+                if (cancel_ != cancellation || !busy_ || required <= 0) return;
+                downloadProgress_ = static_cast<qreal>(prepared) / static_cast<qreal>(required);
+                operationStatus_ = QStringLiteral("Готовим файлы обновления: %1%").arg(qRound(downloadProgress_ * 100));
+                emit changed();
+            }, Qt::QueuedConnection);
+        };
+        qint64 preparedBytes{};
         for (const auto& file : release.files) {
             if (cancellation->load()) return std::unexpected(rutool::Error{rutool::ErrorCode::Cancelled, QStringLiteral("Обновление отменено.")});
             const auto source = QDir(root).filePath(file.path), destination = QDir(stage).filePath(file.path); QDir().mkpath(QFileInfo(destination).absolutePath());
             auto local = rutool::hashFile(source, cancellation);
             if (local && *local == file.sha256 && QFileInfo(source).size() == file.bytes) { if (!QFile::copy(source, destination)) return std::unexpected(updateError(QStringLiteral("Не удалось подготовить неизменённый файл обновления."))); }
             else {
-                QMetaObject::invokeMethod(this, [this, file] { operationStatus_ = QStringLiteral("Скачиваем обновление: %1").arg(file.path); emit changed(); }, Qt::QueuedConnection);
                 const auto url = QUrl(QStringLiteral("https://bluehalo.site/api/installer/application/assets/") + file.asset);
-                auto downloaded = rutool::downloadAsset(url, file.bytes, file.sha256, destination, cancellation, {}, &transfers); if (!downloaded) return std::unexpected(downloaded.error());
+                auto downloaded = rutool::downloadAsset(url, file.bytes, file.sha256, destination, cancellation, [&publishProgress, preparedBytes](qint64 done, qint64) {
+                    publishProgress(preparedBytes + done);
+                }, &transfers); if (!downloaded) return std::unexpected(downloaded.error());
             }
             auto hash = rutool::hashFile(destination, cancellation); if (!hash || *hash != file.sha256) return std::unexpected(updateError(QStringLiteral("Проверка подготовленного файла обновления не прошла.")));
+            preparedBytes += file.bytes;
+            publishProgress(preparedBytes);
         }
         if (!save(QDir(stage).filePath(QStringLiteral("Installer.release.json")), envelope)) return std::unexpected(updateError(QStringLiteral("Не удалось сохранить подписанный манифест обновления.")));
         const auto helperSource = QDir(root).filePath(QStringLiteral("updater/RuToolUpdater.exe")), helperDirectory = QDir(cache).filePath(QStringLiteral("helper")); QDir().mkpath(helperDirectory);

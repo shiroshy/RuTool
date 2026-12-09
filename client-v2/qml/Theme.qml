@@ -20,6 +20,12 @@ QtObject {
     readonly property color primaryStart: "#19ddec"
     readonly property color primaryEnd: "#00a3f7"
     readonly property var darkColors: ({
+        "#cbefff": "#1d506a", "#e8eef7": "#203348", "#fff2d4": "#473e29",
+        "#08668c": "#7dc8ea", "#8db8d3": "#486f8e", "#daedfa": "#182c42", "#a5d2ee": "#203c53",
+        "#e2f2ff": "#071528", "#bed1e1": "#314a62",
+        "#d7f0fa": "#1a344e", "#b9e8fa": "#274b68", "#9acbdf": "#406680",
+        "#dfeefa": "#162b41", "#b4cfe3": "#3b5873", "#76cfea": "#275b7a",
+        "#12354b": "#e2f5ff", "#cbe1f1": "#162c42", "#88abc3": "#68839a",
         "#f6faff": "#101d30",
         "#e8e9f6ff": "#f0071528", "#a8e6f3ff": "#aa0a1e35", "#12e6f3ff": "#160b2845",
         "#405e7e": "#c8e4ff", "#102944": "#f2f8ff", "#075995": "#9de0ff",

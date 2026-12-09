@@ -11,6 +11,7 @@ Item {
     property real gradientY: 1
     Shape {
         anchors.fill: parent
+        antialiasing: true
         preferredRendererType: Shape.CurveRenderer
         ShapePath {
             strokeWidth: 0

@@ -2,11 +2,13 @@ param(
     [Parameter(Mandatory=$true)][string]$ReleaseDirectory,
     [Parameter(Mandatory=$true)][string]$KeysFile,
     [string]$BuildDirectory = (Join-Path $env:LOCALAPPDATA 'RuTool2Builds/Lite-Release'),
-    [string]$Version = '2.1.1',
+    [string]$Version = '2.2.0',
     [string]$SdkRoot,
     [string]$ToolingRoot,
     [string]$Cppcheck,
     [string]$ArchivePath,
+    [string]$PrivateSupportDirectory,
+    [switch]$OfficialPublish,
     [switch]$SkipTests,
     [switch]$KeepTemporaryFiles
 )
@@ -17,7 +19,7 @@ $taskKeys = Get-Content -Raw -LiteralPath $KeysFile | ConvertFrom-Json
 if ($taskKeys.FormatVersion -ne 1 -or $taskKeys.RutPassword -isnot [string] -or [string]::IsNullOrEmpty($taskKeys.RutPassword) -or [Text.Encoding]::UTF8.GetByteCount($taskKeys.RutPassword) -gt 4096) { throw 'Invalid installer keys file.' }
 if ((Test-Path -LiteralPath $taskRelease) -and (Get-ChildItem -LiteralPath $taskRelease -Force | Select-Object -First 1)) { throw 'Use a fresh empty release directory.' }
 $taskDeploy = Join-Path $env:LOCALAPPDATA ('RuTool2Builds/Deployment-' + [guid]::NewGuid().ToString('N'))
-& (Join-Path $PSScriptRoot 'build-windows.ps1') -Configuration Release -BuildDirectory $BuildDirectory -InstallDirectory $taskDeploy -Version $Version -SdkRoot $SdkRoot -ToolingRoot $ToolingRoot -Cppcheck $Cppcheck -WithTests:(!$SkipTests)
+& (Join-Path $PSScriptRoot 'build-windows.ps1') -Configuration Release -BuildDirectory $BuildDirectory -InstallDirectory $taskDeploy -Version $Version -SdkRoot $SdkRoot -ToolingRoot $ToolingRoot -Cppcheck $Cppcheck -WithTests:(!$SkipTests) -OfficialPublish:$OfficialPublish -PrivateSupportDirectory $PrivateSupportDirectory
 if (!(Test-Path -LiteralPath (Join-Path $BuildDirectory 'RuToolInstaller.dll'))) { throw 'Missing native payload' }
 [IO.Directory]::CreateDirectory((Join-Path $taskRelease 'app/config')) | Out-Null
 [IO.Directory]::CreateDirectory((Join-Path $taskRelease 'updater')) | Out-Null

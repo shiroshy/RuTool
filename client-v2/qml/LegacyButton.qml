@@ -26,6 +26,9 @@ Button {
     implicitWidth: contentItem.implicitWidth + leftPadding + rightPadding
     focusPolicy: Qt.StrongFocus
     opacity: enabled && !link ? (down ? pressedOpacity : hovered ? hoverOpacity : 1) : 1
+    scale: enabled ? (down ? 0.976 : hovered ? 1.012 : 1) : 1
+    Behavior on scale { NumberAnimation { duration: 145; easing.type: Easing.OutCubic } }
+    Behavior on opacity { NumberAnimation { duration: 145; easing.type: Easing.OutCubic } }
     hoverEnabled: enabled && visible
     HoverHandler { enabled: button.enabled && button.visible; cursorShape: Qt.PointingHandCursor }
     ToolTip.visible: enabled && visible && hovered && hint.length > 0

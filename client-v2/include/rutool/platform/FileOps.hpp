@@ -6,6 +6,7 @@
 #include <utility>
 
 namespace rutool::platform {
+Result<bool> gameRunning();
 Result<void> requireGameClosed();
 Result<void> requireSafeFile(const QString& path);
 Result<void> requireSafeDirectory(const QString& path);

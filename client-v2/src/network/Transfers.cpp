@@ -6,6 +6,7 @@
 #include <QFileInfo>
 #include <QHttpMultiPart>
 #include <QJsonDocument>
+#include <QJsonArray>
 #include <QNetworkReply>
 #include <QTimer>
 #include <QUuid>
@@ -43,6 +44,30 @@ Result<TranslationRelease> parseTranslationRelease(const QJsonObject& json, qint
             apiValue(result.attestation, QStringLiteral("FileSha256")).toString() != result.sha256 || apiValue(result.attestation, QStringLiteral("WatermarkSha256")).toString() != result.originalHash
             : result.url.host() != QStringLiteral("bluehalo.site") || !result.url.path().startsWith(QStringLiteral("/installer/packages/")) || !result.url.path().endsWith(QStringLiteral(".rut"), Qt::CaseInsensitive)))
         return std::unexpected(error(QStringLiteral("Некорректный, устаревший или несовместимый каталог переводов.")));
+    const auto files = apiValue(json, QStringLiteral("Files")).toArray();
+    const QStringList expected{QStringLiteral("ExcelDB.db"), QStringLiteral("Excel.zip"), QStringLiteral("resources.assets")};
+    if (files.size() == 1 || files.size() == 3) {
+        for (qsizetype i = 0; i < files.size(); ++i) {
+            const auto object = files[i].toObject();
+            const ReleaseFile file{apiValue(object, QStringLiteral("Name")).toString(),
+                apiValue(object, QStringLiteral("OriginalSha256")).toString(), apiValue(object, QStringLiteral("PatchedSha256")).toString()};
+            if (file.name != expected[i] || !isHash(file.original) || !isHash(file.patched) || (i == 0 && file.original != result.originalHash)) {
+                result.files.clear(); break;
+            }
+            result.files.append(file);
+        }
+    }
+    result.filesAttestation = apiValue(json, QStringLiteral("FilesAttestation")).toObject();
+    if (!result.files.isEmpty()) {
+        QByteArray canonical("RuTool release files v1\n");
+        for (const auto& file : std::as_const(result.files))
+            canonical += file.name.toLatin1() + ':' + file.original.toLatin1() + ':' + file.patched.toLatin1() + '\n';
+        const auto digest = QString::fromLatin1(QCryptographicHash::hash(canonical, QCryptographicHash::Sha256).toHex());
+        if (apiValue(result.filesAttestation, QStringLiteral("FileSha256")).toString() != digest ||
+            apiValue(result.filesAttestation, QStringLiteral("WatermarkSha256")).toString() != result.sha256 ||
+            apiValue(result.filesAttestation, QStringLiteral("SignerId")).toString() != result.author)
+            result.files.clear();
+    }
     return result;
 }
 bool allowedAssetUrl(const QUrl& url) {

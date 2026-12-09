@@ -20,16 +20,22 @@ QString apiPath(const QString& native) {
 }
 struct Handle { HANDLE value{INVALID_HANDLE_VALUE}; ~Handle() { if (value != INVALID_HANDLE_VALUE) CloseHandle(value); } };
 }
-Result<void> requireGameClosed() {
+Result<bool> gameRunning() {
     Handle snapshot{CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)};
     if (snapshot.value == INVALID_HANDLE_VALUE) return std::unexpected(io(QStringLiteral("Не удалось проверить, закрыта ли игра.")));
     PROCESSENTRY32W entry{}; entry.dwSize = sizeof(entry);
     if (!Process32FirstW(snapshot.value, &entry)) return std::unexpected(io(QStringLiteral("Не удалось прочитать список процессов.")));
     do {
         if (QString::fromWCharArray(entry.szExeFile).compare(QStringLiteral("BlueArchive.exe"), Qt::CaseInsensitive) == 0)
-            return std::unexpected(io(QStringLiteral("Закройте Blue Archive перед установкой или восстановлением.")));
+            return true;
     } while (Process32NextW(snapshot.value, &entry));
     if (GetLastError() != ERROR_NO_MORE_FILES) return std::unexpected(io(QStringLiteral("Проверка процессов не завершена.")));
+    return false;
+}
+Result<void> requireGameClosed() {
+    const auto running = gameRunning();
+    if (!running) return std::unexpected(running.error());
+    if (*running) return std::unexpected(io(QStringLiteral("Закройте Blue Archive перед установкой или восстановлением.")));
     return {};
 }
 Result<void> requireSafeFile(const QString& path) {

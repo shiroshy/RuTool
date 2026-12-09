@@ -19,6 +19,7 @@ void ClientController::initializePremiumConnections() {
             else premiumStatus_ += QStringLiteral(" · Код не сохранен на этом ПК");
         }
         saveOperations(); emit changed();
+        if (result && result->valid && inTray_ && !catalogWatcher_.isRunning() && !localizationWatcher_.isRunning()) tryTranslationUpdate();
     });
     connect(&premiumCatalogWatcher_, &QFutureWatcherBase::finished, this, [this] {
         const auto result = premiumCatalogWatcher_.result(); premiumTranslations_.clear(); premiumReleases_.clear(); premiumMain_.reset(); premiumLoadingScreens_.reset();
@@ -72,45 +73,42 @@ void ClientController::loadPremiumCatalog() {
 }
 
 void ClientController::downloadAndInstallLoadingScreens() {
-    if (busy_ || !gameValid_ || !premiumActive() || !premiumLoadingScreens_) return;
+    if (busy() || restoreWatcher_.isRunning() || !gameValid_ || !premiumLoadingScreens_) return;
     const auto release = *premiumLoadingScreens_;
     const auto game = gameFolder_;
     const auto backupRoot = QDir(dataRoot_).filePath(QStringLiteral("Backups/Addons/loading-screens"));
-    const auto code = boostyCode_;
+    const bool keepOriginal = recoveryMode() == 2;
     addonWork_ = true;
+    downloadProgress_ = 0;
     busy_ = true;
     cancellable_ = true;
     cancel_ = std::make_shared<std::atomic_bool>(false);
     const auto cancel = cancel_;
     operationStatus_ = QStringLiteral("Скачиваем русские экраны загрузки…");
+    addonStatus_ = operationStatus_;
     emit changed();
-    workWatcher_.setFuture(QtConcurrent::run([this, release, game, backupRoot, code, cancel]() -> rutool::Result<Work> {
+    workWatcher_.setFuture(QtConcurrent::run([this, release, game, backupRoot, cancel, keepOriginal]() -> rutool::Result<Work> {
         QTemporaryDir staging;
         if (!staging.isValid())
             return std::unexpected(rutool::Error{rutool::ErrorCode::Io, QStringLiteral("Не удалось создать папку загрузки дополнения.")});
         const auto url = QUrl(QStringLiteral("https://bluehalo.site/api/installer/premium/addons/loading-screens"));
         const auto path = staging.filePath(QStringLiteral("loading-screens.rudp"));
-        auto downloaded = rutool::downloadAsset(url, release.bytes, release.sha256, path, cancel, {}, nullptr, code.toUtf8());
+        auto downloaded = rutool::downloadAsset(url, release.bytes, release.sha256, path, cancel, [this, cancel](qint64 done, qint64 total) {
+            reportDownload(done, total, cancel, true);
+        });
         if (!downloaded) return std::unexpected(downloaded.error());
         QMetaObject::invokeMethod(this, [this, cancel] {
             if (cancel_ != cancel || !addonWork_ || !busy_) return;
+            downloadProgress_ = -1;
             operationStatus_ = QStringLiteral("Проверяем и устанавливаем русские экраны загрузки…");
+            addonStatus_ = operationStatus_;
             emit changed();
         }, Qt::QueuedConnection);
-        const auto authorize = [&]() -> rutool::Result<void> {
-            rutool::InstallerApi api(cancel);
-            const auto response = api.post(QStringLiteral("api/installer/premium/check"), {{QStringLiteral("Code"), code}});
-            if (!response) return std::unexpected(response.error());
-            const auto grant = rutool::parsePremiumStatus(*response);
-            if (!grant) return std::unexpected(grant.error());
-            if (!grant->valid)
-                return std::unexpected(rutool::Error{rutool::ErrorCode::AccessDenied, QStringLiteral("Для установки дополнения нужен действующий код бусти.")});
-            return rutool::platform::requireGameClosed();
-        };
-        const auto installed = rutool::installLoadingScreensAddon(game, path, backupRoot, authorize, cancel);
+        const auto installed = rutool::installLoadingScreensAddon(game, path, backupRoot, rutool::platform::requireGameClosed, cancel, keepOriginal);
         if (!installed) return std::unexpected(installed.error());
         const auto status = installed->alreadyInstalled ? QStringLiteral("Русские экраны загрузки уже установлены.")
-            : QStringLiteral("Русские экраны загрузки установлены. Исходная копия сохранена.");
+            : keepOriginal ? QStringLiteral("Русские экраны загрузки установлены. Исходная копия сохранена.")
+                           : QStringLiteral("Русские экраны загрузки установлены.");
         return Work{{}, status, {}, false, false, {}};
     }));
 }

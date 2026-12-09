@@ -2,7 +2,16 @@
 #include <QGuiApplication>
 #include <QScreen>
 #include <QCursor>
+#include <QDir>
 #include <algorithm>
+
+namespace {
+const auto startupKey = QStringLiteral("HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Run");
+const auto startupName = QStringLiteral("RuTool");
+QString startupCommand() {
+    return QStringLiteral("\"%1\" --tray").arg(QDir::toNativeSeparators(QCoreApplication::applicationFilePath()));
+}
+}
 
 QRect fitWindowPlacement(const QRect& saved, const QList<QRect>& screens, int preferred) {
     if (screens.isEmpty()) return {0, 0, 1100, 825};
@@ -32,6 +41,19 @@ void UiState::setDarkTheme(bool value) {
     dark_ = value;
     if (persistent_) { settings_.setValue(QStringLiteral("appearance/dark"), dark_); settings_.sync(); }
     emit themeChanged();
+}
+bool UiState::autoStart() const {
+    if (!persistent_) return false;
+    const QSettings startup(startupKey, QSettings::NativeFormat);
+    return startup.value(startupName).toString() == startupCommand();
+}
+void UiState::setAutoStart(bool enabled) {
+    if (!persistent_) return;
+    QSettings startup(startupKey, QSettings::NativeFormat);
+    if (enabled) startup.setValue(startupName, startupCommand());
+    else if (startup.value(startupName).toString() == startupCommand()) startup.remove(startupName);
+    startup.sync();
+    emit autoStartChanged();
 }
 bool UiState::hasAcceptedAgreement(const QString& hash) const {
     return !hash.isEmpty() && settings_.value(QStringLiteral("agreement/sha256")).toString() == hash;

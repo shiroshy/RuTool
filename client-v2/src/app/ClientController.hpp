@@ -1,4 +1,6 @@
 #pragma once
+#include "LauncherSupport.hpp"
+#include "PortalAccount.hpp"
 #include <QObject>
 #include <QFutureWatcher>
 #include <rutool/core/RutInspection.hpp>
@@ -17,17 +19,29 @@
 class ClientController final : public QObject {
     Q_OBJECT
     Q_PROPERTY(QString serviceStatus READ serviceStatus NOTIFY changed)
+    Q_PROPERTY(qreal downloadProgress READ downloadProgress NOTIFY changed)
+    Q_PROPERTY(bool addonInProgress READ addonInProgress NOTIFY changed)
+    Q_PROPERTY(QString addonStatus READ addonStatus NOTIFY changed)
     Q_PROPERTY(QString releaseStatus READ releaseStatus NOTIFY changed)
     Q_PROPERTY(QString packageStatus READ packageStatus NOTIFY changed)
     Q_PROPERTY(QString packageHash READ packageHash NOTIFY changed)
     Q_PROPERTY(bool busy READ busy NOTIFY changed)
     Q_PROPERTY(bool canCancel READ canCancel NOTIFY changed)
+    Q_PROPERTY(bool gameLaunchBlocked READ gameLaunchBlocked NOTIFY changed)
     Q_PROPERTY(QString packagePath READ packagePath NOTIFY changed)
     Q_PROPERTY(QString packageName READ packageName NOTIFY changed)
     Q_PROPERTY(bool hasPackage READ hasPackage NOTIFY changed)
     Q_PROPERTY(bool packageError READ packageError NOTIFY changed)
     Q_PROPERTY(bool packagePending READ packagePending NOTIFY changed)
     Q_PROPERTY(bool packageDownloading READ packageDownloading NOTIFY changed)
+    Q_PROPERTY(PortalAccount* portalAccount READ portalAccount CONSTANT)
+    Q_PROPERTY(LauncherSupport* launcherSupport READ launcherSupport CONSTANT)
+    Q_PROPERTY(QVariantList launcherNews READ launcherNews NOTIFY launcherNewsChanged)
+    Q_PROPERTY(bool translationUpdateAvailable READ translationUpdateAvailable NOTIFY changed)
+    Q_PROPERTY(QString localizationState READ localizationState NOTIFY changed)
+    Q_PROPERTY(bool autoUpdates READ autoUpdates WRITE setAutoUpdates NOTIFY changed)
+    Q_PROPERTY(int recoveryMode READ recoveryMode WRITE setRecoveryMode NOTIFY changed)
+    Q_PROPERTY(bool steamVerifying READ steamVerifying NOTIFY changed)
     Q_PROPERTY(QString gameFolder READ gameFolder WRITE setGameFolder NOTIFY changed)
     Q_PROPERTY(QString gameState READ gameState NOTIFY changed)
     Q_PROPERTY(bool gameValid READ gameValid NOTIFY changed)
@@ -61,17 +75,36 @@ public:
     explicit ClientController(QObject* parent = nullptr);
     ~ClientController() override;
     const QString& serviceStatus() const { return serviceStatus_; }
+    qreal downloadProgress() const { return downloadProgress_; }
+    bool addonInProgress() const { return addonWork_; }
+    const QString& addonStatus() const { return addonStatus_; }
     const QString& releaseStatus() const { return releaseStatus_; }
     const QString& packageStatus() const { return packageStatus_; }
     const QString& packageHash() const { return packageHash_; }
-    bool busy() const { return busy_; }
-    bool canCancel() const { return busy_ && cancellable_; }
+    bool busy() const { return busy_ || steamVerifying_; }
+    bool canCancel() const { return busy_ && cancellable_ && (!cancel_ || !cancel_->load()); }
+    bool gameLaunchBlocked() const { return gameLaunchBlocked_; }
     const QString& packagePath() const { return packagePath_; }
     const QString& packageName() const { return packageName_; }
     bool hasPackage() const { return !packagePath_.isEmpty(); }
     bool packageError() const { return packageError_; }
     bool packagePending() const { return packagePhase_ != PackagePhase::Idle; }
     bool packageDownloading() const { return packagePhase_ == PackagePhase::Downloading; }
+    PortalAccount* portalAccount() { return &portalAccount_; }
+    LauncherSupport* launcherSupport() { return &launcherSupport_; }
+    QVariantList launcherNews() const { return launcherNews_; }
+    Q_INVOKABLE void refreshNews();
+    bool translationUpdateAvailable() const;
+    QString localizationState() const;
+    bool autoUpdates() const;
+    int recoveryMode() const;
+    bool steamVerifying() const { return steamVerifying_; }
+    void setAutoUpdates(bool enabled);
+    void setRecoveryMode(int mode);
+    Q_INVOKABLE void launchGame();
+    Q_INVOKABLE void updateTranslation();
+    void setInTray(bool enabled);
+    Q_INVOKABLE void requestTray() { emit trayRequested(); }
     const QString& gameFolder() const { return gameFolder_; }
     QString gameState() const;
     bool gameValid() const { return gameValid_; }
@@ -94,6 +127,7 @@ public:
     Q_INVOKABLE void checkReportAttachments(const QList<QUrl>& urls);
     Q_INVOKABLE void start(const QString& isolatedDataRoot = {});
     Q_INVOKABLE void loadCatalog();
+    Q_INVOKABLE void downloadAndInstallVersion(const QString& releaseId = {});
     Q_INVOKABLE void downloadTranslation(const QString& releaseId = {});
     const QString& boostyCode() const { return boostyCode_; }
     void setBoostyCode(const QString& code);
@@ -110,8 +144,8 @@ public:
     Q_INVOKABLE void restoreFiles();
     Q_INVOKABLE void confirmAction(const QString& token, bool accepted);
     Q_INVOKABLE void submitReport(const QString& username, const QString& text, const QString& topic, const QList<QUrl>& attachments);
-    bool canInstall() const { return session_ && gameValid_ && !busy_ && !restoreWatcher_.isRunning(); }
-    bool canRestore() const { return restoreAvailable_ && gameValid_ && !busy_; }
+    bool canInstall() const { return session_ && gameValid_ && !busy() && !restoreWatcher_.isRunning(); }
+    bool canRestore() const { return gameValid_ && !busy_ && !steamVerifying_ && (recoveryMode() == 1 || (recoveryMode() == 2 && restoreAvailable_)); }
     const QString& operationStatus() const { return operationStatus_; }
     const QVariantMap& primaryRelease() const { return primaryRelease_; }
     const QString& installationCount() const { return installationCount_; }
@@ -125,6 +159,9 @@ public:
     Q_INVOKABLE void checkApplicationUpdate(bool candidate = false);
     Q_INVOKABLE void requestApplicationUpdate();
 signals:
+    void trayRequested();
+    void translationPublished(const QString& version);
+    void launcherNewsChanged();
     void changed();
     void contentChanged();
     void logExported(const QUrl& url, bool ok, const QString& message);
@@ -165,6 +202,9 @@ private:
     std::optional<rutool::TranslationRelease> premiumMain_;
     std::optional<rutool::PremiumAddon> premiumLoadingScreens_;
     bool addonWork_{};
+    qreal downloadProgress_{-1};
+    QString addonStatus_;
+    void reportDownload(qint64 done, qint64 total, const rutool::Cancellation& operation, bool addon);
     QVariantList premiumReleases_;
     QFutureWatcher<rutool::Result<qint64>> countWatcher_;
     QFutureWatcher<rutool::Result<RestoreWork>> restoreWatcher_;
@@ -208,6 +248,28 @@ private:
     QString packagePath_;
     QString packageName_;
     QString gameFolder_;
+    PortalAccount portalAccount_;
+    LauncherSupport launcherSupport_;
+    QVariantList launcherNews_;
+    QFutureWatcher<QVariantList> newsWatcher_;
+    QString checkedLocalization_;
+    struct FileDigest { qint64 size; QDateTime modified, changed; QString hash; };
+    struct LocalizationCheck { QString status; bool compatible{}, recognizedPrevious{}; };
+    QHash<QString, FileDigest> localizationHashes_;
+    QFutureWatcher<LocalizationCheck> localizationWatcher_;
+    QFutureWatcher<QString> detectionWatcher_;
+    bool localizationAgain_{};
+    bool steamVerifying_{};
+    bool autoInstallAfterDownload_{};
+    bool backgroundInstallAfterDownload_{};
+    bool inTray_{}, manualTranslationUpdate_{}, manualAllowSteam_{}, strictTranslationPackage_{}, compatibleTranslation_{};
+    QTimer translationPoll_;
+    QTimer gameLaunchPoll_;
+    bool gameLaunchBlocked_{};
+    void refreshLocalization();
+    void tryTranslationUpdate();
+    void recordTranslationRelease(qint64 sequence, const QString& version);
+    void startSteamVerification(bool forTranslation = false);
     QString serviceStatus_{QStringLiteral("Нажмите «Проверить связь»")};
     QString releaseStatus_{QStringLiteral("Анонс ещё не проверен")};
     QString packageStatus_{QStringLiteral("Выберите .rut для проверки структуры")};

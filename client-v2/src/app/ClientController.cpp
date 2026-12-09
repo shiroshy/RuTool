@@ -13,6 +13,9 @@
 
 ClientController::ClientController(QObject* parent) : QObject(parent), services_(rutool::updatePublicKey(), this) {
     initializeOperationsConnections();
+    connect(&portalAccount_, &PortalAccount::changed, this, [this] {
+        launcherSupport_.setPortalSession(portalAccount_.supportSession());
+    });
     initializePremiumConnections();
     credits_ = rutool::defaultCredits();
     QFile license(QStringLiteral(":/assets/License.txt"));
@@ -72,6 +75,7 @@ ClientController::~ClientController() {
     watcher_.waitForFinished(); exportWatcher_.waitForFinished(); attachmentWatcher_.waitForFinished(); workWatcher_.waitForFinished();
     catalogWatcher_.waitForFinished(); countWatcher_.waitForFinished(); restoreWatcher_.waitForFinished(); reportWatcher_.waitForFinished(); updateWatcher_.waitForFinished();
     premiumWatcher_.waitForFinished(); premiumCatalogWatcher_.waitForFinished();
+    localizationWatcher_.waitForFinished();
     cacheCleanup_.waitForFinished();
 }
 void ClientController::refreshServices() {
@@ -119,13 +123,13 @@ void ClientController::inspectPackage(const QUrl& url) {
     }
     watcher_.setFuture(QtConcurrent::run([path, cancellation] { return rutool::inspectRut(path, cancellation); }));
 }
-void ClientController::cancel() { if (cancellable_ && cancel_) cancel_->store(true); services_.cancel(); }
+void ClientController::cancel() { if (cancellable_ && cancel_) cancel_->store(true); services_.cancel(); emit changed(); }
 QString ClientController::gameState() const {
     return gameValid_ ? QStringLiteral("✓  Папка выбрана") : gameFolder_.isEmpty() ? QStringLiteral("Папка не выбрана") : QStringLiteral("Проверьте папку");
 }
 void ClientController::setGameFolder(const QString& path) {
     const auto normalized = path.trimmed().isEmpty() ? QString{} : QDir::toNativeSeparators(QDir::cleanPath(path.trimmed()));
-    if (busy_ || gameFolder_ == normalized) return;
+    if (busy_ || steamVerifying_ || gameFolder_ == normalized) return;
     if (operationalStarted_ && !gameFolder_.isEmpty()) saveOperations();
     const auto oldSettingsGame = operationalSettings_.value(QStringLiteral("GameFolder")).toString();
     gameFolder_ = normalized;
@@ -140,7 +144,7 @@ void ClientController::setGameFolder(const QString& path) {
         QStringLiteral("BlueArchive_Data/StreamingAssets/PUB/Resource/Preload/TableBundles/ExcelDB.db")));
     gameValid_ = !gameFolder_.isEmpty() && database.isFile() && database.isReadable();
     if (!gameValid_ && !gameFolder_.isEmpty()) logError(QStringLiteral("GameFolder"), QStringLiteral("MISSING_DATABASE"), QStringLiteral("Ожидаемая база игры не найдена в выбранном каталоге"));
-    if (operationalStarted_) { saveOperations(); refreshRestore(); }
+    if (operationalStarted_) { saveOperations(); refreshRestore(); refreshLocalization(); }
     emit changed();
 }
 void ClientController::chooseGameFolder(const QUrl& url) {
@@ -150,7 +154,11 @@ void ClientController::logError(const QString& operation, const QString& code, c
     diagnostic_.record(operation, code, message, details); hasErrors_ = true; emit changed();
 }
 void ClientController::recordRuntimeError(const QString& detail) {
-    logError(QStringLiteral("QML"), QStringLiteral("RUNTIME"), QStringLiteral("Ошибка интерфейса"), detail);
+    diagnostic_.record(QStringLiteral("QML"), QStringLiteral("RUNTIME"), QStringLiteral("Ошибка интерфейса"), detail);
+    if (!hasErrors_) {
+        hasErrors_ = true;
+        QTimer::singleShot(0, this, [this] { emit changed(); });
+    }
 }
 QUrl ClientController::suggestedLogFile() const {
     return QUrl::fromLocalFile(QDir(QStandardPaths::writableLocation(QStandardPaths::DocumentsLocation)).filePath(

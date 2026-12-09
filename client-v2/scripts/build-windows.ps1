@@ -5,8 +5,11 @@ param(
     [string]$Cppcheck,
     [string]$BuildDirectory,
     [string]$InstallDirectory,
-    [string]$Version = '2.1.1',
+    [string]$KeysFile,
+    [string]$Version = '2.2.0',
     [switch]$WithTests,
+    [string]$PrivateSupportDirectory,
+    [switch]$OfficialPublish,
     [switch]$Benchmarks
 )
 $ErrorActionPreference = 'Stop'
@@ -37,7 +40,8 @@ try {
     $env:PATH = "$taskCompiler;$taskQt/bin;$ToolingRoot/Scripts;$taskPreviousPath"
     $taskTestFlag = if ($WithTests) { 'ON' } else { 'OFF' }
     $taskBenchmarkFlag = if ($Benchmarks) { 'ON' } else { 'OFF' }
-    & $taskCmake -S $taskSource -B $BuildDirectory -G Ninja "-DCMAKE_BUILD_TYPE=$Configuration" "-DCMAKE_PREFIX_PATH=$taskQt" "-DCPPCHECK_EXECUTABLE=$Cppcheck" '-DRUTOOL_STATIC_ANALYSIS=ON' '-DRUTOOL_WARNINGS_AS_ERRORS=ON' "-DRUTOOL_BENCHMARKS=$taskBenchmarkFlag" "-DRUTOOL_APP_VERSION=$Version" "-DBUILD_TESTING=$taskTestFlag"
+    $taskOfficialFlag = if ($OfficialPublish) { "ON" } else { "OFF" }
+    & $taskCmake -S $taskSource -B $BuildDirectory -G Ninja "-DCMAKE_BUILD_TYPE=$Configuration" "-DCMAKE_PREFIX_PATH=$taskQt" "-DCPPCHECK_EXECUTABLE=$Cppcheck" '-DRUTOOL_STATIC_ANALYSIS=ON' '-DRUTOOL_WARNINGS_AS_ERRORS=ON' "-DRUTOOL_BENCHMARKS=$taskBenchmarkFlag" "-DRUTOOL_APP_VERSION=$Version" "-DBUILD_TESTING=$taskTestFlag" "-DRUTOOL_OFFICIAL_PUBLISH=$taskOfficialFlag" "-DRUTOOL_PRIVATE_SUPPORT_DIR=$PrivateSupportDirectory"
     if ($LASTEXITCODE) { throw 'CMake configuration failed' }
     & $taskCmake --build $BuildDirectory -j 4
     if ($LASTEXITCODE) { throw 'C++ compilation or static analysis failed' }
@@ -48,6 +52,14 @@ try {
     if ($InstallDirectory) {
         & $taskCmake --install $BuildDirectory --prefix $InstallDirectory
         if ($LASTEXITCODE) { throw 'Qt deployment failed' }
+        if ($KeysFile) {
+            $taskConfig = Join-Path $InstallDirectory 'bin/app/config'
+            $taskKeys = Get-Content -Raw -LiteralPath $KeysFile | ConvertFrom-Json
+            if ($taskKeys.FormatVersion -ne 1 -or $taskKeys.RutPassword -isnot [string] -or [string]::IsNullOrEmpty($taskKeys.RutPassword) -or [Text.Encoding]::UTF8.GetByteCount($taskKeys.RutPassword) -gt 4096) { throw 'Invalid installer keys file.' }
+            New-Item -ItemType Directory -Force $taskConfig | Out-Null
+            Copy-Item -LiteralPath $KeysFile -Destination (Join-Path $taskConfig 'installer-keys.json') -Force
+            Copy-Item -LiteralPath (Join-Path $taskSource 'config/update-public.der') -Destination $taskConfig -Force
+        }
     }
     Write-Output "PASS: $Configuration Windows build and Cppcheck (developer tests: $WithTests). Output: $BuildDirectory"
 } finally { $env:PATH = $taskPreviousPath }

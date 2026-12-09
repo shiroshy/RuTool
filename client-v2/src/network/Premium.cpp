@@ -22,7 +22,7 @@ Result<TranslationRelease> parseItem(const QJsonObject& object, bool main) {
 }
 }
 bool premiumAssetUrl(const QUrl& url) {
-    static const QRegularExpression path(QStringLiteral("^/api/installer/premium/(?:packages/(?:[a-f0-9]{32}|main)|addons/loading-screens)$"));
+    static const QRegularExpression path(QStringLiteral("^/api/installer/premium/packages/(?:[a-f0-9]{32}|main)$"));
     return allowedAssetUrl(url) && url.host() == QStringLiteral("bluehalo.site") && url.query().isEmpty() && path.match(url.path()).hasMatch();
 }
 Result<PremiumStatus> parsePremiumStatus(const QJsonObject& json) {

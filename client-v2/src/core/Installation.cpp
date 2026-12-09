@@ -290,7 +290,7 @@ Result<QByteArray> applyAddonDelta(QByteArrayView original, QByteArrayView delta
     return output;
 }
 Result<InstallationResult> installLoadingScreensAddon(const QString& game, const QString& deltaPath, const QString& backupRoot,
-    const CommitGuard& guard, const Cancellation& cancel) {
+    const CommitGuard& guard, const Cancellation& cancel, bool keepOriginal) {
     const auto originalHash = QStringLiteral("484bf96d71159a93249ce99ddedc48c7cb26bf2729c242866e8ec6ee8c11ac80");
     const auto patchedHash = QStringLiteral("7bd04d57f812d78b8c41f9d8ce3a43502578866ef65d4d5dff7bf78c8429581f");
     constexpr qint64 bundleSize = 42310619;
@@ -324,7 +324,7 @@ Result<InstallationResult> installLoadingScreensAddon(const QString& game, const
     QSaveFile file(generated);
     if (!file.open(QIODevice::WriteOnly) || file.write(*output) != output->size() || !file.commit())
         return std::unexpected(invalid(QStringLiteral("Не удалось подготовить русские экраны загрузки.")));
-    auto backup = replace({{target, generated, originalHash, patchedHash, {}}}, backupRoot, true, guard, cancel);
+    auto backup = replace({{target, generated, originalHash, patchedHash, {}}}, backupRoot, keepOriginal, guard, cancel);
     if (!backup) return std::unexpected(backup.error());
     return InstallationResult{*backup, false};
 }
@@ -378,6 +378,30 @@ Result<void> restoreOriginal(const QString& game, const QString& backup, const C
     auto restored = replace(*receipt, {}, false, [] { return platform::requireGameClosed(); }, cancel);
     if (!restored) return std::unexpected(restored.error());
     return {};
+}
+Result<void> pruneOriginalBackups(const QString& backupRoot, const QString& keep, bool includeAddons) {
+    if (!QFileInfo::exists(backupRoot)) return {};
+    auto safe = platform::requireSafeDirectory(backupRoot); if (!safe) return std::unexpected(safe.error());
+    const auto kept = QFileInfo(keep).fileName().section(QStringLiteral(".baretool-backup-"), 1);
+    const QRegularExpression name(QStringLiteral(R"(^(ExcelDB[.]db|Excel[.]zip|resources[.]assets)\.baretool-backup-([0-9a-f]{32}\.db)(?:\.baretool-backup\.json|\.rut-bundle\.json)?$)"),
+        QRegularExpression::CaseInsensitiveOption);
+    const QRegularExpression addonName(QStringLiteral(R"(^prologgroup-assets-[a-zA-Z0-9_.-]+\.bundle\.baretool-backup-[0-9a-f]{32}\.db(?:\.baretool-backup\.json)?$)"),
+        QRegularExpression::CaseInsensitiveOption);
+    const QDir directory(backupRoot);
+    const auto clean = [](const QDir& root, const QRegularExpression& expected, const QString& preserve) -> Result<void> {
+        if (!root.exists()) return {};
+        auto trusted = platform::requireSafeDirectory(root.absolutePath()); if (!trusted) return std::unexpected(trusted.error());
+        for (const auto& file : root.entryInfoList(QDir::Files | QDir::NoSymLinks)) {
+            const auto match = expected.match(file.fileName());
+            if (match.hasMatch() && (preserve.isEmpty() || match.captured(2).compare(preserve, Qt::CaseInsensitive) != 0)
+                && !QFile::remove(file.absoluteFilePath()))
+                return std::unexpected(Error{ErrorCode::Io, QStringLiteral("Не удалось удалить старую резервную копию RuTool.")});
+        }
+        return {};
+    };
+    auto result = clean(directory, name, kept);
+    if (result && includeAddons) result = clean(QDir(directory.filePath(QStringLiteral("Addons/loading-screens"))), addonName, {});
+    return result;
 }
 Result<QString> findOriginalBackup(const QString& game, const QString& backupRoot, const Cancellation& cancel) {
     if (!QFileInfo::exists(backupRoot)) return QString{};

@@ -15,6 +15,10 @@ if (!(Test-Path -LiteralPath "$taskSdk/6.8.3/mingw_64/bin/Qt6Quick.dll")) {
     & $taskPython -m aqt install-qt windows desktop 6.8.3 win64_mingw --outputdir $taskSdk --archives qtbase qtdeclarative qttools qtsvg
     if ($LASTEXITCODE) { throw 'Qt kit download/checksum verification failed' }
 }
+if (!(Test-Path -LiteralPath "$taskSdk/6.8.3/mingw_64/plugins/imageformats/qwebp.dll")) {
+    & $taskPython -m aqt install-qt windows desktop 6.8.3 win64_mingw --outputdir $taskSdk --noarchives -m qtimageformats
+    if ($LASTEXITCODE) { throw 'Qt Image Formats download/checksum verification failed' }
+}
 if (!(Test-Path -LiteralPath "$taskSdk/Tools/mingw1310_64/bin/g++.exe")) {
     & $taskPython -m aqt install-tool windows desktop tools_mingw1310 --outputdir $taskSdk
     if ($LASTEXITCODE) { throw 'MinGW kit download/checksum verification failed' }

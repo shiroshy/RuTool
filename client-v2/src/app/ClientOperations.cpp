@@ -1,5 +1,9 @@
 #include "ClientController.hpp"
 #include "CacheCleanup.hpp"
+#include <rutool/core/GameLibrary.hpp>
+#include <QDesktopServices>
+#include <QElapsedTimer>
+#include <QPointer>
 #include <QCoreApplication>
 #include <QCryptographicHash>
 #include <QFile>
@@ -12,6 +16,8 @@
 #include <QRegularExpression>
 #include <QtConcurrent>
 #include <utility>
+#include <algorithm>
+#include <array>
 
 namespace {
 QString operationalRoot() { return QDir(QStandardPaths::writableLocation(QStandardPaths::GenericDataLocation)).filePath(QStringLiteral("RuToolInstaller")); }
@@ -19,13 +25,58 @@ QJsonObject settingsFile(const QString& path) { QFile file(path); if (!file.open
 rutool::Error failure(const QString& message) { return {rutool::ErrorCode::InvalidInput, message}; }
 }
 void ClientController::initializeOperationsConnections() {
+    translationPoll_.setInterval(15 * 60 * 1000);
+    connect(&translationPoll_, &QTimer::timeout, this, [this] {
+        if (operationalSettings_.value(QStringLiteral("AutoUpdates")).toBool()) verifyBoostyCode();
+        loadCatalog();
+    });
+    connect(&newsWatcher_, &QFutureWatcherBase::finished, this, [this] { launcherNews_ = newsWatcher_.result(); emit launcherNewsChanged(); });
+    connect(&detectionWatcher_, &QFutureWatcherBase::finished, this, [this] {
+        if (gameFolder_.isEmpty() && !detectionWatcher_.result().isEmpty()) setGameFolder(detectionWatcher_.result());
+        emit changed();
+    });
+    connect(&localizationWatcher_, &QFutureWatcherBase::finished, this, [this] {
+        if (std::exchange(localizationAgain_, false)) refreshLocalization();
+        else {
+            const auto result = localizationWatcher_.result();
+            checkedLocalization_ = result.status;
+            compatibleTranslation_ = result.compatible;
+            if (latestTranslation_ && checkedLocalization_ == QStringLiteral("Перевод установлен")) {
+                QJsonObject originals, patched;
+                for (const auto& file : latestTranslation_->files) {
+                    originals[file.name] = file.original;
+                    patched[file.name] = file.patched;
+                }
+                const QJsonObject verified{{QStringLiteral("Package"), latestTranslation_->sha256},
+                    {QStringLiteral("Game"), gameFolder_}, {QStringLiteral("Files"), patched}, {QStringLiteral("Originals"), originals}};
+                if (operationalSettings_.value(QStringLiteral("VerifiedTranslation")).toObject() != verified) {
+                    operationalSettings_[QStringLiteral("VerifiedTranslation")] = verified;
+                    saveOperations();
+                }
+            } else if (result.recognizedPrevious) {
+                auto previous = operationalSettings_.value(QStringLiteral("VerifiedTranslation")).toObject();
+                if (previous.value(QStringLiteral("Game")).toString().isEmpty()) {
+                    previous[QStringLiteral("Game")] = gameFolder_;
+                    operationalSettings_[QStringLiteral("VerifiedTranslation")] = previous;
+                    saveOperations();
+                }
+            }
+            tryTranslationUpdate();
+        }
+        emit changed();
+    });
     connect(&workWatcher_, &QFutureWatcherBase::finished, this, [this] {
         const auto result = workWatcher_.result(); busy_ = false; cancellable_ = true;
+        const bool installAfterDownload = std::exchange(autoInstallAfterDownload_, false);
+        const bool backgroundInstall = std::exchange(backgroundInstallAfterDownload_, false);
         const bool addonWork = std::exchange(addonWork_, false);
+        downloadProgress_ = -1;
+        if (addonWork) addonStatus_ = result ? result->status : result.error().message;
         const bool packageWork = packagePending();
         const bool downloaded = packageWork && (packageDownloading() || (packagePath_.isEmpty() && !packageName_.isEmpty()));
         packagePhase_ = PackagePhase::Idle;
         if (!result) {
+            if (downloaded && strictTranslationPackage_) manualTranslationUpdate_ = false;
             if (result.error().code == rutool::ErrorCode::AccessDenied) {
                 premiumAccepted_ = false; premiumValidThrough_ = {}; premiumStatus_ = result.error().message;
                 operationalSettings_.remove(QStringLiteral("BoostyCodeProtected")); saveOperations();
@@ -52,7 +103,7 @@ void ClientController::initializeOperationsConnections() {
             if (!result->helper.isEmpty()) {
                 auto started = rutool::platform::launchHidden(result->helper, {QStringLiteral("--plan"), result->plan}, QCoreApplication::applicationDirPath());
                 if (!started) logError(QStringLiteral("Updater"), QStringLiteral("START"), started.error().message);
-                else { QCoreApplication::quit(); return; }
+                else { QCoreApplication::exit(0); return; }
             }
             if (result->session) {
                 session_ = result->session; packagePath_ = QDir::toNativeSeparators(session_->package.source); packageHash_ = session_->package.sourceHash; packageStatus_ = session_->trustDetail; packageError_ = false;
@@ -62,16 +113,52 @@ void ClientController::initializeOperationsConnections() {
                 if (latestTranslation_ && session_->package.sourceHash == latestTranslation_->sha256) operationalSettings_[QStringLiteral("LatestTranslationSequence")] = latestTranslation_->sequence;
                 saveOperations();
             }
+            if (result->session && session_->official && latestTranslation_ && latestTranslation_->files.isEmpty() &&
+                session_->package.sourceHash == latestTranslation_->sha256) {
+                const auto& package = session_->package;
+                latestTranslation_->files = {{QStringLiteral("ExcelDB.db"), package.originalHash, package.patchedHash}};
+                if (package.bundle) {
+                    latestTranslation_->files.append({QStringLiteral("Excel.zip"), package.bundleHashes[3], package.bundleHashes[1]});
+                    latestTranslation_->files.append({QStringLiteral("resources.assets"), package.bundleHashes[4], package.bundleHashes[2]});
+                }
+                if (strictTranslationPackage_) refreshLocalization();
+            }
+            if (installAfterDownload && result->session) QTimer::singleShot(0, this, [this, checked = result->session, backgroundInstall] {
+                if (session_ == checked && (!backgroundInstall || autoUpdates())) {
+                    if (strictTranslationPackage_) runInstall(false);
+                    else installTranslation();
+                }
+            });
             if (!result->mismatch.empty()) {
                 approvedBefore_ = result->mismatch;
                 askConfirmation(2, QStringLiteral("Версии файлов не совпадают"), QStringLiteral("Файлы игры отличаются от версии, для которой подготовлен перевод. Принудительная установка может не работать после обновления игры. Изменённые файлы не попадут в резервные копии оригинала. Продолжить?"));
+            }
+            if (result->installed && session_ && session_->official && latestTranslation_ &&
+                session_->package.sourceHash == latestTranslation_->sha256) {
+                const auto& package = session_->package;
+                QJsonObject translated{{QStringLiteral("ExcelDB.db"), package.patchedHash}};
+                if (package.bundle) {
+                    translated[QStringLiteral("Excel.zip")] = package.bundleHashes[1];
+                    translated[QStringLiteral("resources.assets")] = package.bundleHashes[2];
+                }
+                operationalSettings_[QStringLiteral("VerifiedTranslation")] = QJsonObject{
+                    {QStringLiteral("Package"), latestTranslation_->sha256}, {QStringLiteral("Files"), translated},
+                    {QStringLiteral("Game"), gameFolder_},
+                    {QStringLiteral("Originals"), [&] {
+                        QJsonObject originals{{QStringLiteral("ExcelDB.db"), package.originalHash}};
+                        if (package.bundle) {
+                            originals[QStringLiteral("Excel.zip")] = package.bundleHashes[3];
+                            originals[QStringLiteral("resources.assets")] = package.bundleHashes[4];
+                        }
+                        return originals;
+                    }()}};
             }
             if (result->installed || result->restored) {
                 backupPath_ = result->backup; operationalSettings_[QStringLiteral("BackupPath")] = backupPath_;
                 if (result->installed && !operationalSettings_.value(QStringLiteral("InstallationRegistered")).toBool()) operationalSettings_[QStringLiteral("InstallationPending")] = true;
                 operationalSettings_[QStringLiteral("PackagePath")] = QString{}; if (session_) session_->downloadLease.reset(); session_.reset(); selectedDownloadLease_.reset(); packagePath_.clear(); packageName_.clear(); packageHash_.clear();
                 operationalSettings_[QStringLiteral("PendingDownloadedPackage")] = false;
-                saveOperations(); cleanDownloads(); refreshRestore(); refreshCount();
+                saveOperations(); cleanDownloads(); refreshRestore(); refreshCount(); refreshLocalization();
             }
         }
         emit changed();
@@ -79,10 +166,35 @@ void ClientController::initializeOperationsConnections() {
     connect(&catalogWatcher_, &QFutureWatcherBase::finished, this, [this] {
         const auto result = catalogWatcher_.result();
         if (result) {
+            auto files = result->files;
+            if (files.isEmpty() && latestTranslation_ && latestTranslation_->sha256 == result->sha256)
+                files = latestTranslation_->files;
+            if (files.isEmpty()) {
+                const auto previous = operationalSettings_.value(QStringLiteral("VerifiedTranslation")).toObject();
+                if (previous.value(QStringLiteral("Package")).toString() == result->sha256) {
+                    const auto originals = previous.value(QStringLiteral("Originals")).toObject();
+                    const auto patched = previous.value(QStringLiteral("Files")).toObject();
+                    for (const auto& name : {QStringLiteral("ExcelDB.db"), QStringLiteral("Excel.zip"), QStringLiteral("resources.assets")}) {
+                        if (originals.value(name).toString().size() == 64 && patched.value(name).toString().size() == 64)
+                            files.append({name, originals.value(name).toString(), patched.value(name).toString()});
+                    }
+                    if (files.size() != patched.size() || (files.size() != 1 && files.size() != 3) ||
+                        files.first().original != result->originalHash) files.clear();
+                }
+            }
             latestTranslation_ = *result;
+            latestTranslation_->files = std::move(files);
             primaryRelease_ = {{QStringLiteral("id"), result->id}, {QStringLiteral("name"), QStringLiteral("Перевод Blue Archive · %1").arg(result->version)},
                 {QStringLiteral("author"), result->author}, {QStringLiteral("publishedAt"), result->published.toLocalTime().toString(QStringLiteral("dd.MM.yyyy HH:mm"))}};
-        } else { operationStatus_ = result.error().message; logError(QStringLiteral("Catalog"), QStringLiteral("NETWORK"), result.error().message); }
+            recordTranslationRelease(result->sequence, result->version);
+        } else {
+            operationStatus_ = result.error().message;
+            manualTranslationUpdate_ = false;
+            emit changed();
+            return;
+        }
+        refreshLocalization();
+        if (latestTranslation_->files.isEmpty()) tryTranslationUpdate();
         emit changed();
     });
     connect(&countWatcher_, &QFutureWatcherBase::finished, this, [this] {
@@ -119,6 +231,8 @@ void ClientController::initializeOperationsConnections() {
 void ClientController::start(const QString& isolatedDataRoot) {
     if (operationalStarted_) return;
     operationalStarted_ = true; dataRoot_ = isolatedDataRoot.isEmpty() ? operationalRoot() : QFileInfo(isolatedDataRoot).absoluteFilePath();
+    launcherSupport_.configure(dataRoot_);
+    portalAccount_.configure(dataRoot_);
     const auto nativeSettings = QDir(dataRoot_).filePath(QStringLiteral("client-v2-settings.json"));
     if (QFileInfo::exists(nativeSettings)) {
         QFile settings(nativeSettings); QJsonParseError parseError;
@@ -150,8 +264,10 @@ void ClientController::start(const QString& isolatedDataRoot) {
     static const QRegularExpression uuidN(QStringLiteral("^[0-9a-fA-F]{32}$"));
     if (!uuidN.match(operationalSettings_.value(QStringLiteral("ReportClientId")).toString()).hasMatch()) operationalSettings_[QStringLiteral("ReportClientId")] = QUuid::createUuid().toString(QUuid::Id128);
     setGameFolder(operationalSettings_.value(QStringLiteral("GameFolder")).toString()); refreshRestore(); saveOperations();
+    if (gameFolder_.isEmpty())
+        detectionWatcher_.setFuture(QtConcurrent::run([] { return rutool::detectSteamGame(rutool::launcherGames().first(), rutool::steamRoots()); }));
     if (!busy_ && QFileInfo::exists(selectedDownload)) inspectPackage(QUrl::fromLocalFile(selectedDownload));
-    cooldownTimer_.start(1000); loadCatalog(); startPremium(); refreshCount(); checkApplicationUpdate(); emit changed();
+    cooldownTimer_.start(1000); refreshNews(); loadCatalog(); startPremium(); refreshCount(); checkApplicationUpdate(); emit changed();
 }
 void ClientController::cleanDownloads(const QString& preservedPath) {
     if (dataRoot_.isEmpty()) return;
@@ -207,7 +323,12 @@ void ClientController::loadCatalog() {
     const auto minimum = operationalSettings_.value(QStringLiteral("LatestTranslationSequence")).toInteger(0); const auto cancel = lifetime_;
     catalogWatcher_.setFuture(QtConcurrent::run([minimum, cancel]() -> rutool::Result<rutool::TranslationRelease> {
         rutool::InstallerApi api(cancel); auto response = api.get(QStringLiteral("api/installer/releases/latest")); if (!response) return std::unexpected(response.error());
-        return rutool::parseTranslationRelease(*response, minimum);
+        auto release = rutool::parseTranslationRelease(*response, minimum);
+        if (release && !release->files.isEmpty()) {
+            auto verified = api.post(QStringLiteral("api/verify"), release->filesAttestation);
+            if (!verified || !rutool::apiValue(*verified, QStringLiteral("Valid")).toBool()) release->files.clear();
+        }
+        return release;
     }));
 }
 rutool::Result<std::shared_ptr<ClientController::Session>> ClientController::prepare(const QString& path, const QString& keysPath, const rutool::Cancellation& cancel, rutool::InstallerApi* transport) {
@@ -222,7 +343,7 @@ rutool::Result<std::shared_ptr<ClientController::Session>> ClientController::pre
     if (!latest && latest.error().code == rutool::ErrorCode::Cancelled) return std::unexpected(latest.error());
     if (latest) {
         auto publication = rutool::parseTranslationRelease(*latest, 0);
-        if (publication && publication->originalHash == package->originalHash && (!package->bundle || session->official)) {
+        if (publication && publication->originalHash == package->originalHash && (!package->bundle || (session->official && publication->sha256 == package->sourceHash))) {
             auto trusted = api.post(QStringLiteral("api/verify"), publication->attestation);
             if (!trusted && trusted.error().code == rutool::ErrorCode::Cancelled) return std::unexpected(trusted.error());
             session->originalVerified = trusted && rutool::apiValue(*trusted, QStringLiteral("Valid")).toBool();
@@ -232,8 +353,90 @@ rutool::Result<std::shared_ptr<ClientController::Session>> ClientController::pre
     if (cancel && cancel->load()) return std::unexpected(rutool::Error{rutool::ErrorCode::Cancelled, QStringLiteral("Проверка пакета отменена.")});
     return session;
 }
+void ClientController::downloadAndInstallVersion(const QString& releaseId) {
+    if (busy() || !gameValid_ || restoreWatcher_.isRunning()) return;
+    downloadTranslation(releaseId);
+    autoInstallAfterDownload_ = packageDownloading();
+}
+
+void ClientController::setInTray(bool enabled) {
+    if (inTray_ == enabled) return;
+    inTray_ = enabled;
+    if (enabled) {
+        translationPoll_.start();
+        if (operationalStarted_) {
+            if (operationalSettings_.value(QStringLiteral("AutoUpdates")).toBool()) verifyBoostyCode();
+            loadCatalog();
+        }
+    }
+    else translationPoll_.stop();
+}
+
+void ClientController::recordTranslationRelease(qint64 sequence, const QString& version) {
+    const auto observed = operationalSettings_.value(QStringLiteral("ObservedTranslationSequence"))
+        .toInteger(operationalSettings_.value(QStringLiteral("LatestTranslationSequence")).toInteger());
+    if (sequence <= observed) return;
+    operationalSettings_[QStringLiteral("ObservedTranslationSequence")] = sequence;
+    saveOperations();
+    if (inTray_ && observed > 0) emit translationPublished(version);
+}
+
+void ClientController::updateTranslation() {
+    if (busy() || !gameValid_ || restoreWatcher_.isRunning() || !latestTranslation_) return;
+    manualTranslationUpdate_ = true;
+    manualAllowSteam_ = true;
+    if (latestTranslation_->files.isEmpty()) tryTranslationUpdate();
+    else refreshLocalization();
+}
+
+void ClientController::tryTranslationUpdate() {
+    const bool manual = std::exchange(manualTranslationUpdate_, false);
+    const bool prepared = strictTranslationPackage_ && session_ && latestTranslation_ && session_->package.sourceHash == latestTranslation_->sha256;
+    if ((!manual && (!inTray_ || !autoUpdates() || premiumWatcher_.isRunning() || (session_ && !prepared) || !confirmationToken_.isEmpty())) ||
+        busy() || restoreWatcher_.isRunning() || !gameValid_ || !latestTranslation_ ||
+        checkedLocalization_ == QStringLiteral("Перевод установлен")) return;
+    if (!manual && !translationUpdateAvailable()) return;
+    if (!rutool::platform::requireGameClosed()) {
+        if (manual) operationStatus_ = QStringLiteral("Закройте Blue Archive перед обновлением перевода.");
+        return;
+    }
+    const auto manifest = rutool::steamManifest(rutool::launcherGames().first(), gameFolder_);
+    if (manifest.isEmpty()) {
+        if (manual) operationStatus_ = QStringLiteral("Не удалось проверить состояние Blue Archive в Steam.");
+        return;
+    }
+    if (latestTranslation_->files.isEmpty()) {
+        if (rutool::steamManifestValue(manifest, QStringLiteral("StateFlags")) != QStringLiteral("4") && !manual) return;
+        downloadTranslation(QString{});
+        strictTranslationPackage_ = packageDownloading();
+        manualTranslationUpdate_ = strictTranslationPackage_ && manual;
+        return;
+    }
+    if (!compatibleTranslation_ || rutool::steamManifestValue(manifest, QStringLiteral("StateFlags")) != QStringLiteral("4")) {
+        operationStatus_ = QStringLiteral("Ожидаем совместимую версию игры в Steam.");
+        if (manual && std::exchange(manualAllowSteam_, false)) startSteamVerification(true);
+        return;
+    }
+    if (prepared) runInstall(false);
+    else {
+        downloadAndInstallVersion(QString{});
+        strictTranslationPackage_ = packageDownloading();
+        backgroundInstallAfterDownload_ = strictTranslationPackage_ && !manual;
+    }
+}
+void ClientController::reportDownload(qint64 done, qint64 total, const rutool::Cancellation& operation, bool addon) {
+    QMetaObject::invokeMethod(this, [this, done, total, operation, addon] {
+        if (cancel_ != operation || !busy_ || total <= 0 || (addon ? !addonWork_ : !packageDownloading())) return;
+        downloadProgress_ = std::clamp(static_cast<qreal>(done) / static_cast<qreal>(total), 0.0, 1.0);
+        operationStatus_ = (addon ? QStringLiteral("Скачиваем экраны загрузки: %1 / %2 МБ")
+                                 : QStringLiteral("Скачиваем перевод: %1 / %2 МБ")).arg(done / (1024 * 1024)).arg(total / (1024 * 1024));
+        if (addon) addonStatus_ = operationStatus_;
+        emit changed();
+    }, Qt::QueuedConnection);
+}
 void ClientController::downloadTranslation(const QString& releaseId) {
-    if (busy_) return;
+    if (busy()) return;
+    strictTranslationPackage_ = false;
     std::optional<rutool::TranslationRelease> selectedRelease;
     if (releaseId == QStringLiteral("main")) { if (premiumMainAvailable()) selectedRelease = premiumMain_; }
     else if (releaseId.isEmpty() || (latestTranslation_ && releaseId == latestTranslation_->id)) selectedRelease = latestTranslation_;
@@ -255,6 +458,7 @@ void ClientController::downloadTranslation(const QString& releaseId) {
     busy_ = true; cancellable_ = true; cancel_ = std::make_shared<std::atomic_bool>(false); const auto cancellation = cancel_;
     packageName_ = release.premium ? release.name + QStringLiteral(" · Premium") : QStringLiteral("Blue Archive · %1").arg(release.version);
     packagePhase_ = PackagePhase::Downloading;
+    downloadProgress_ = 0;
     packageStatus_ = QStringLiteral("Проверка целостности и подписи начнётся после завершения скачивания.");
     operationStatus_ = QStringLiteral("Скачиваем перевод…"); emit changed();
     workWatcher_.setFuture(QtConcurrent::run([this, release, keysPath, path, cancellation, premiumCode]() -> rutool::Result<Work> {
@@ -269,12 +473,13 @@ void ClientController::downloadTranslation(const QString& releaseId) {
         if (!release.attestation.isEmpty()) { auto verified = api.post(QStringLiteral("api/verify"), release.attestation); if (!verified || !rutool::apiValue(*verified, QStringLiteral("Valid")).toBool()) return std::unexpected(failure(QStringLiteral("Подпись публикации .rut не подтверждена."))); }
         if (!QDir().mkpath(QFileInfo(path).absolutePath())) return std::unexpected(failure(QStringLiteral("Не удалось создать кэш загрузок.")));
         auto lease = rutool::platform::FileLock::cacheEntry(path); if (!lease) return std::unexpected(lease.error());
-        auto downloaded = rutool::downloadAsset(release.url, release.bytes, release.sha256, path, cancellation, [this](qint64 done, qint64 total) {
-            QMetaObject::invokeMethod(this, [this, done, total] { operationStatus_ = QStringLiteral("Скачиваем перевод: %1 / %2 МБ").arg(done / (1024 * 1024)).arg(total / (1024 * 1024)); emit changed(); }, Qt::QueuedConnection);
+        auto downloaded = rutool::downloadAsset(release.url, release.bytes, release.sha256, path, cancellation, [this, cancellation](qint64 done, qint64 total) {
+            reportDownload(done, total, cancellation, false);
         }, nullptr, premiumCode);
         if (!downloaded) return std::unexpected(downloaded.error());
         QMetaObject::invokeMethod(this, [this, cancellation] {
             if (cancel_ != cancellation || !busy_ || !packageDownloading()) return;
+            downloadProgress_ = -1;
             packagePhase_ = PackagePhase::Checking; packageStatus_ = QStringLiteral("Файл скачан. Проверяем целостность и подпись автора…");
             operationStatus_ = QStringLiteral("Проверяем скачанный перевод…"); emit changed();
         }, Qt::QueuedConnection);
@@ -293,7 +498,7 @@ void ClientController::askConfirmation(int action, const QString& heading, const
 }
 void ClientController::installTranslation() {
     if (!canInstall()) return;
-    if (!session_->originalVerified && !restoreAvailable_) {
+    if (recoveryMode() == 2 && !session_->originalVerified && !restoreAvailable_) {
         askConfirmation(1, QStringLiteral("Локальное восстановление недоступно"),
             QStringLiteral("Исходные файлы этого пакета не подтверждены. Постоянная копия оригинала не будет создана; для возврата файлов потребуется проверка Steam. Продолжить установку?") +
             (session_->official ? QString{} : QStringLiteral("\nПодлинность перевода также не подтверждена.")));
@@ -305,22 +510,59 @@ void ClientController::installTranslation() {
 void ClientController::runInstall(bool unverified, std::vector<QString> approved) {
     if (!canInstall() || (!session_->official && !unverified)) return;
     const auto session = session_; const auto game = gameFolder_, previous = backupPath_, backupRoot = QDir(dataRoot_).filePath(QStringLiteral("Backups"));
-    installingUnverified_ = unverified; busy_ = true; cancellable_ = false; operationStatus_ = QStringLiteral("Устанавливаем перевод…"); cancel_ = std::make_shared<std::atomic_bool>(false); const auto cancel = cancel_;
+    const bool keepOriginal = recoveryMode() == 2;
+    const bool strict = strictTranslationPackage_;
+    const auto recorded = operationalSettings_.value(QStringLiteral("VerifiedTranslation")).toObject();
+    const auto steam = strict ? rutool::steamManifest(rutool::launcherGames().first(), game) : QString{};
+    installingUnverified_ = unverified; busy_ = true; cancellable_ = true; operationStatus_ = QStringLiteral("Устанавливаем перевод…"); cancel_ = std::make_shared<std::atomic_bool>(false); const auto cancel = cancel_;
     emit changed();
-    workWatcher_.setFuture(QtConcurrent::run([session, game, previous, backupRoot, approved, cancel]() -> rutool::Result<Work> {
+    workWatcher_.setFuture(QtConcurrent::run([this, session, game, previous, backupRoot, approved = std::move(approved), cancel, keepOriginal, strict, recorded, steam]() mutable -> rutool::Result<Work> {
+        const auto commitGuard = [&]() -> rutool::Result<void> {
+            if (strict && (steam.isEmpty() || rutool::steamManifestValue(steam, QStringLiteral("StateFlags")) != QStringLiteral("4")))
+                return std::unexpected(failure(QStringLiteral("Steam изменяет файлы игры. Повторим проверку после завершения.")));
+            return rutool::platform::requireGameClosed();
+        };
+        if (auto ready = commitGuard(); !ready) return std::unexpected(ready.error());
         auto observed = rutool::installationHashes(game, session->package.bundle, cancel); if (!observed) return std::unexpected(observed.error());
         std::vector<QString> originals{session->package.originalHash}, patched{session->package.patchedHash};
         if (session->package.bundle) { originals.push_back(session->package.bundleHashes[3]); originals.push_back(session->package.bundleHashes[4]); patched.push_back(session->package.bundleHashes[1]); patched.push_back(session->package.bundleHashes[2]); }
-        if (approved.empty() && *observed != originals && *observed != patched) return Work{{}, {}, {}, false, false, *observed};
+        if (approved.empty() && *observed != originals && *observed != patched) {
+            if (!strict) return Work{{}, {}, {}, false, false, *observed};
+            const auto oldFiles = recorded.value(QStringLiteral("Files")).toObject();
+            const auto oldOriginals = recorded.value(QStringLiteral("Originals")).toObject();
+            const std::array names{QStringLiteral("ExcelDB.db"), QStringLiteral("Excel.zip"), QStringLiteral("resources.assets")};
+            for (size_t i = 0; i < observed->size(); ++i) {
+                if ((*observed)[i] == originals[i]) continue;
+                if (recorded.value(QStringLiteral("Game")).toString() != game ||
+                    oldOriginals.value(names[i]).toString() != originals[i] || oldFiles.value(names[i]).toString() != (*observed)[i])
+                    return std::unexpected(failure(QStringLiteral("Файлы игры изменились. Обновление перевода отложено.")));
+            }
+            approved = *observed;
+        }
         rutool::InstallationRequest request{game, session->package, backupRoot, previous, approved, approved.empty() ? QString{} : session->package.patchedHash};
-        request.originalVerified = session->originalVerified;
-        auto installed = rutool::installPackage(request, []() -> rutool::Result<void> { return {}; }, cancel);
+        request.originalVerified = session->originalVerified && keepOriginal;
+        auto installed = rutool::installPackage(request, [&] {
+            const auto ready = commitGuard();
+            if (ready) QMetaObject::invokeMethod(this, [this, cancel] {
+                if (cancel_ == cancel && busy_) { cancellable_ = false; emit changed(); }
+            }, Qt::QueuedConnection);
+            return ready;
+        }, cancel);
         if (!installed) return std::unexpected(installed.error());
+        if (!installed->originalBackup.isEmpty() && !installed->alreadyInstalled) {
+            auto cleaned = rutool::pruneOriginalBackups(backupRoot, installed->originalBackup);
+            if (!cleaned)
+                return Work{{}, QStringLiteral("Перевод установлен. Не удалось удалить одну из прежних резервных копий."), installed->originalBackup, true, false, {}};
+        }
         if (session->ownedDownload) QFile::remove(session->package.source);
         return Work{{}, installed->alreadyInstalled ? QStringLiteral("Этот перевод уже установлен. Файлы игры не изменены.") : installed->originalBackup.isEmpty() ? QStringLiteral("Перевод установлен. Для возврата оригинала используйте проверку Steam.") : QStringLiteral("Перевод установлен. Исходная копия сохранена."), installed->originalBackup, true, false, {}};
     }));
 }
-void ClientController::restoreFiles() { if (canRestore()) askConfirmation(3, QStringLiteral("Восстановление"), QStringLiteral("Восстановить подтверждённые исходные файлы игры?")); }
+void ClientController::restoreFiles() {
+    if (!canRestore()) return;
+    if (recoveryMode() == 1) askConfirmation(5, QStringLiteral("Восстановление Steam"), QStringLiteral("Steam проверит файлы Blue Archive и вернёт изменённые файлы. Продолжить?"));
+    else askConfirmation(3, QStringLiteral("Восстановление"), QStringLiteral("Восстановить подтверждённые исходные файлы игры?"));
+}
 void ClientController::runRestore() {
     if (!canRestore()) return;
     const auto game = gameFolder_, backup = backupPath_;
@@ -334,7 +576,7 @@ void ClientController::confirmAction(const QString& token, bool accepted) {
     if (token.isEmpty() || token != confirmationToken_ || busy_) return;
     const auto action = confirmationAction_; confirmationToken_.clear(); confirmationAction_ = 0;
     if (!accepted) { approvedBefore_.clear(); operationStatus_ = QStringLiteral("Операция отменена."); emit changed(); return; }
-    if (action == 1) runInstall(true); else if (action == 2) { auto approved = std::move(approvedBefore_); runInstall(installingUnverified_, std::move(approved)); } else if (action == 3) runRestore(); else if (action == 4) runApplicationUpdate();
+    if (action == 1) runInstall(true); else if (action == 2) { auto approved = std::move(approvedBefore_); runInstall(installingUnverified_, std::move(approved)); } else if (action == 3) runRestore(); else if (action == 4) runApplicationUpdate(); else if (action == 5) startSteamVerification();
 }
 QString ClientController::reportCooldown() const {
     const auto next = QDateTime::fromString(operationalSettings_.value(QStringLiteral("ReportNextAllowedAtUtc")).toString(), Qt::ISODateWithMs); const auto seconds = QDateTime::currentDateTimeUtc().secsTo(next);
@@ -345,4 +587,143 @@ void ClientController::submitReport(const QString& username, const QString& text
     if (!reportCooldown().isEmpty()) { emit reportSent(false, reportCooldown()); return; }
     const rutool::ReportRequest request{operationalSettings_.value(QStringLiteral("ReportClientId")).toString(), username, text, topic, urls}; const auto cancel = lifetime_;
     reportWatcher_.setFuture(QtConcurrent::run([request, cancel] { return rutool::sendReport(request, cancel); })); emit changed();
+}
+
+QString ClientController::localizationState() const {
+    if (detectionWatcher_.isRunning() || localizationWatcher_.isRunning() || catalogWatcher_.isRunning()) return QStringLiteral("Проверка файлов…");
+    if (gameFolder_.isEmpty()) return QStringLiteral("Не выбрана папка");
+    if (!gameValid_) return QStringLiteral("Не найдена игра");
+    if (translationUpdateAvailable()) return QStringLiteral("Перевод установлен");
+    return checkedLocalization_.isEmpty() ? QStringLiteral("Манифест недоступен") : checkedLocalization_;
+}
+bool ClientController::translationUpdateAvailable() const {
+    if (checkedLocalization_ == QStringLiteral("Обновление доступно")) return true;
+    if (!latestTranslation_ || !latestTranslation_->files.isEmpty() || !gameValid_) return false;
+    const auto recorded = operationalSettings_.value(QStringLiteral("VerifiedTranslation")).toObject();
+    const auto previous = recorded.value(QStringLiteral("Package")).toString();
+    return recorded.value(QStringLiteral("Game")).toString() == gameFolder_ && !previous.isEmpty() && previous != latestTranslation_->sha256;
+}
+bool ClientController::autoUpdates() const { return premiumActive() && operationalSettings_.value(QStringLiteral("AutoUpdates")).toBool(); }
+void ClientController::setAutoUpdates(bool enabled) {
+    if (enabled && !premiumActive()) { emit changed(); return; }
+    operationalSettings_[QStringLiteral("AutoUpdates")] = enabled; saveOperations(); emit changed();
+}
+int ClientController::recoveryMode() const {
+    return std::clamp(operationalSettings_.value(QStringLiteral("RecoveryMode")).toInt(2), 0, 2);
+}
+void ClientController::setRecoveryMode(int mode) {
+    if (!operationalStarted_ || busy() || restoreWatcher_.isRunning() || mode == recoveryMode() || mode < 0 || mode > 2) return;
+    const bool removeBackups = recoveryMode() == 2 && mode != 2;
+    operationalSettings_[QStringLiteral("RecoveryMode")] = mode; saveOperations();
+    if (removeBackups) {
+        const auto root = QDir(dataRoot_).filePath(QStringLiteral("Backups"));
+        restoreWatcher_.setFuture(QtConcurrent::run([root]() -> rutool::Result<RestoreWork> {
+            auto purged = rutool::pruneOriginalBackups(root, {}, true);
+            if (!purged) return std::unexpected(purged.error());
+            return RestoreWork{false, QString{}};
+        }));
+    }
+    emit changed();
+}
+void ClientController::refreshLocalization() {
+    if (localizationWatcher_.isRunning()) { localizationAgain_ = true; return; }
+    checkedLocalization_.clear();
+    if (!gameValid_ || !latestTranslation_ || latestTranslation_->files.isEmpty()) return;
+    const auto game = gameFolder_; const auto files = latestTranslation_->files; const auto cancel = lifetime_;
+    const auto previous = operationalSettings_.value(QStringLiteral("VerifiedTranslation")).toObject();
+    const auto previousFiles = previous.value(QStringLiteral("Files")).toObject();
+    const auto previousPackage = previous.value(QStringLiteral("Package")).toString();
+    const bool newer = !previousPackage.isEmpty() && previousPackage != latestTranslation_->sha256;
+    const bool knownGame = previous.value(QStringLiteral("Game")).toString() == game;
+    const auto previousOriginals = knownGame ? previous.value(QStringLiteral("Originals")).toObject() : QJsonObject{};
+    localizationWatcher_.setFuture(QtConcurrent::run([this, game, files, cancel, previousFiles, previousOriginals, newer, knownGame] () -> LocalizationCheck {
+        qsizetype matched{}, translated{}, older{}, olderTranslated{};
+        bool compatible = true;
+        for (const auto& file : files) {
+            QString path = rutool::gameDatabasePath(game);
+            if (file.name == QStringLiteral("Excel.zip")) path = QFileInfo(path).dir().filePath(file.name);
+            if (file.name == QStringLiteral("resources.assets")) path = QDir(game).filePath(QStringLiteral("BlueArchive_Data/") + file.name);
+            const QFileInfo info(path);
+            if (!info.isFile()) { compatible = false; continue; }
+            auto found = localizationHashes_.constFind(path);
+            QString digest;
+            if (found != localizationHashes_.cend() && info.size() == found->size && info.lastModified() == found->modified &&
+                info.metadataChangeTime() == found->changed) digest = found->hash;
+            else {
+                const auto hashed = rutool::hashFile(path, cancel);
+                if (!hashed) return {QStringLiteral("Не удалось проверить файлы")};
+                const QFileInfo after(path);
+                if (info.size() != after.size() || info.lastModified() != after.lastModified() ||
+                    info.metadataChangeTime() != after.metadataChangeTime()) return {QStringLiteral("Steam изменяет файлы игры")};
+                digest = *hashed;
+                if (localizationHashes_.size() >= 24) localizationHashes_.clear();
+                localizationHashes_.insert(path, {info.size(), info.lastModified(), info.metadataChangeTime(), digest});
+            }
+            if (digest == file.patched) { ++matched; if (file.patched != file.original) ++translated; }
+            const bool oldPatch = digest == previousFiles.value(file.name).toString();
+            if (oldPatch) { ++older; if (digest != file.original) ++olderTranslated; }
+            compatible &= digest == file.original || (oldPatch && previousOriginals.value(file.name).toString() == file.original);
+        }
+        if (matched == files.size() && translated > 0)
+            return {QStringLiteral("Перевод установлен"), compatible};
+        const bool recognizedPrevious = olderTranslated > 0 && older == previousFiles.size();
+        if (newer && (knownGame || recognizedPrevious))
+            return {QStringLiteral("Обновление доступно"), compatible, recognizedPrevious};
+        if (translated > 0 || olderTranslated > 0) return {QStringLiteral("Перевод установлен частично"), compatible};
+        return {QStringLiteral("Перевод не установлен"), compatible};
+    }));
+}
+void ClientController::launchGame() {
+    if (!gameValid_ || busy() || gameLaunchBlocked_) return;
+    const auto running = rutool::platform::gameRunning();
+    if (!running) { operationStatus_ = running.error().message; emit changed(); return; }
+    gameLaunchBlocked_ = true;
+    emit changed();
+    if (!*running && !QDesktopServices::openUrl(QUrl(QStringLiteral("steam://rungameid/") + rutool::launcherGames().first().appId))) {
+        gameLaunchBlocked_ = false;
+        operationStatus_ = QStringLiteral("Не удалось запустить Steam."); emit changed();
+        return;
+    }
+    QObject::disconnect(&gameLaunchPoll_, &QTimer::timeout, this, nullptr);
+    QElapsedTimer wait;
+    wait.start();
+    connect(&gameLaunchPoll_, &QTimer::timeout, this, [this, wait, seen = *running]() mutable {
+        const auto running = rutool::platform::gameRunning();
+        if (!running) return;
+        if (*running) { seen = true; return; }
+        if (!seen && !wait.hasExpired(45'000)) return;
+        gameLaunchPoll_.stop();
+        gameLaunchBlocked_ = false;
+        emit changed();
+    });
+    gameLaunchPoll_.start(1000);
+}
+void ClientController::startSteamVerification(bool forTranslation) {
+    if (forTranslation ? busy() : (!canRestore() || recoveryMode() != 1)) return;
+    const auto entry = rutool::launcherGames().first();
+    const auto path = rutool::steamManifest(entry, gameFolder_);
+    constexpr auto steamWorkFlags = 128U | 256U | 512U | 1024U | 2048U | 4096U | 65536U;
+    const bool alreadyWorking = (rutool::steamManifestValue(path, QStringLiteral("StateFlags")).toUInt() & steamWorkFlags) != 0;
+    if (path.isEmpty() || ((!forTranslation || !alreadyWorking) && !QDesktopServices::openUrl(QUrl(QStringLiteral("steam://validate/") + entry.appId)))) {
+        operationStatus_ = QStringLiteral("Не удалось запустить проверку. Проверьте папку установки и клиент Steam."); emit changed(); return;
+    }
+    steamVerifying_ = true; operationStatus_ = QStringLiteral("Steam проверяет целостность файлов…"); emit changed();
+    auto* timer = new QTimer(this);
+    auto elapsed = std::make_shared<QElapsedTimer>(); elapsed->start();
+    connect(timer, &QTimer::timeout, this, [this, timer, path, elapsed, forTranslation, observed = alreadyWorking]() mutable {
+        bool valid = false;
+        const auto flags = rutool::steamManifestValue(path, QStringLiteral("StateFlags")).toUInt(&valid);
+        if (valid && (flags & steamWorkFlags) != 0) observed = true;
+        const bool completed = observed && valid && flags == 4U;
+        const bool timedOut = elapsed->hasExpired(observed ? 45 * 60 * 1000 : 90 * 1000);
+        if (!completed && !timedOut) return;
+        timer->stop(); timer->deleteLater(); steamVerifying_ = false;
+        operationStatus_ = completed ? QStringLiteral("Steam завершил проверку. Сверяем файлы…")
+            : QStringLiteral("Steam не подтвердил завершение проверки. Проверьте состояние в Steam.");
+        manualTranslationUpdate_ = forTranslation;
+        refreshLocalization();
+        if (!forTranslation) refreshRestore();
+        emit changed();
+    });
+    timer->start(1000);
 }
